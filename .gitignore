@@ -1,0 +1,24 @@
+# 환경/시크릿 — 절대 커밋 금지
+.env
+secrets/*
+!secrets/README.md
+
+# 파이썬 런타임 생성물
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# 빌드 산출물
+dist/
+build/
+*.egg-info/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store

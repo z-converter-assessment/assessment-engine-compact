@@ -1,0 +1,38 @@
+# 런타임 생성물
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# 빌드 산출물 (builder stage 가 자체 생성)
+dist/
+build/
+*.egg-info/
+
+# 버전 관리 / IDE / OS
+.git/
+.idea/
+.vscode/
+.DS_Store
+
+# 로그
+*.log
+
+# compose (wheel 이미지 build 에 불필요)
+docker-compose.yml
+
+# 시크릿 — 절대 이미지에 포함되면 안 됨
+.env
+secrets/
+
+# 테스트 (이미지 내 불필요)
+tests/
+
+# 문서 (이미지 내 불필요)
+env.example
+README.md
+.claude/

@@ -1,0 +1,117 @@
+# Prod 단일 배포 — TimescaleDB + RabbitMQ + migrate(1회성) + consumer.
+#
+# dev 경로 없음(prod 전용). 비밀번호는 file-secret 채널로만 주입 — ./secrets/{postgres,rabbitmq}_password
+# 파일(권한 600)을 두면 /run/secrets 로 마운트돼 컨테이너 env(docker inspect·/proc/environ)에 안 뜬다.
+# 앱(consumer·migrate)은 pydantic secrets_dir(/run/secrets)이 파일명(postgres_password·rabbitmq_password)을
+# 자동 매핑한다. 생성: secrets/README.md.
+#
+# 기동:  cp env.example .env  ->  secrets/* 파일 배치  ->  docker compose up -d --build
+# 종료:  docker compose down   (consumer 는 SIGTERM 으로 graceful 종료)
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  rabbitmq_password:
+    file: ./secrets/rabbitmq_password
+
+# consumer·migrate 공용 이미지 — build 1회 후 태그 공유.
+x-app-image: &app-image
+  image: ${COMPACT_IMAGE:-assessment-engine-compact:latest}
+  build:
+    context: .
+
+services:
+  postgres:
+    restart: unless-stopped
+    image: timescale/timescaledb-ha:pg16  # TimescaleDB (hypertable)
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-assessment}
+      POSTGRES_USER: ${POSTGRES_USER:-assessment}
+      # PASSWORD 는 _FILE 로만 (둘 다 set 이면 entrypoint 에러).
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    ports:
+      # 호스트 publish 포트(외부 접근용) — 앱 내부 접속 포트(POSTGRES_PORT)와 분리. 컨테이너 간은 항상 5432.
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      # timescaledb-ha 실제 PGDATA 는 /home/postgres/pgdata/data. PGDATA_HOST 주입 시 host bind, 미주입 시 named volume.
+      - ${PGDATA_HOST:-postgres_data}:/home/postgres/pgdata/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-assessment}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  rabbitmq:
+    restart: unless-stopped
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-assessment}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-/assessment}
+    # rabbitmq:3.13 은 _PASS_FILE 미지원 — entrypoint wrapper 로 파일을 읽어 주입 (첫 부팅에만 유효).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - export RABBITMQ_DEFAULT_PASS="$(cat /run/secrets/rabbitmq_password)"; exec docker-entrypoint.sh rabbitmq-server
+    secrets:
+      - rabbitmq_password
+    ports:
+      # 5672 — 외부 호스트의 agent 가 broker 로 발행하는 통로 (노출 필수). 호스트 publish 포트는 내부와 분리.
+      - "${RABBITMQ_HOST_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_HOST_PORT:-15672}:15672"
+    volumes:
+      - ${MQ_DATA_HOST:-rabbitmq_data}:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # 마이그레이션 1회성(init-container 패턴) — postgres healthy 후 alembic upgrade head 실행 후 종료.
+  # wheel install 이라 alembic.ini 는 패키지 안 `_alembic.ini` — importlib.resources 로 경로 동적 해석.
+  # ENTRYPOINT(python -m) 를 sh 로 override. $$ 는 compose 변수 보간 escape.
+  migrate:
+    <<: *app-image
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python -m alembic -c "$$(python -c 'from importlib.resources import files; print(files("assessment_engine_compact") / "_alembic.ini")')" upgrade head
+    env_file: ${ENV_FILE:-.env}
+    environment:
+      APP_ENV: ${APP_ENV:-prod}
+      POSTGRES_HOST: postgres
+    # migrate 는 DB 만 쓰지만 단일 Settings 의 prod 검증이 DB+MQ 자격을 모두 요구 — 같은 앱 이미지라 둘 다 마운트.
+    secrets:
+      - postgres_password
+      - rabbitmq_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  consumer:
+    <<: *app-image
+    # ENTRYPOINT(python -m) + CMD(이미지 default) -> python -m assessment_engine_compact.consumer.
+    restart: unless-stopped
+    env_file: ${ENV_FILE:-.env}
+    environment:
+      APP_ENV: ${APP_ENV:-prod}
+      POSTGRES_HOST: postgres
+      RABBITMQ_HOST: rabbitmq
+    secrets:
+      - postgres_password
+      - rabbitmq_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  postgres_data:
+  rabbitmq_data:

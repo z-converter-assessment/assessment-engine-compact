@@ -1,0 +1,170 @@
+"""메시지 스키마 -> DB DTO 매핑.
+
+원본 엔진 mappers 에서 service_classifier(service_categories 사전계산) 의존을 제거한 컴팩트 버전.
+서비스 카테고리는 read 경로(다른 애플리케이션)가 services/listen_ports JSONB 로 직접 산출한다.
+"""
+
+from assessment_engine_compact.consumer.metric_normalize import clamp_ceiling
+from assessment_engine_compact.consumer.schemas import ErrorInput, InventoryInput, MetricsInput
+from assessment_engine_compact.db.dtos.inbound import (
+    DiskIoEntry,
+    MountUsageEntry,
+    NetIoEntry,
+    ServerErrorCreate,
+    ServerInventoryCreate,
+    ServerMetricCreate,
+)
+
+
+def build_placeholder_inventory(data: MetricsInput) -> ServerInventoryCreate:
+    """metrics 메시지로부터 최소 정보의 placeholder inventory 생성.
+
+    composite_id 미등록 상태에서 metrics 가 도착하면 drop 하지 않기 위한 임시 등록. 정적 정보는
+    None/빈 배열로 두고, 다음 진짜 inventory 도착 시 upsert_server 가 덮어씀.
+    """
+    return ServerInventoryCreate(
+        composite_id=data.composite_id,
+        machine_id=data.machine_id,
+        hostname=data.hostname,
+        agent_version=data.agent_version,
+        collected_at=data.collected_at,
+        boot_time=data.boot_time,
+        agent_started_at=data.agent_started_at,
+        os_family=None,
+        os_id=None,
+        os_version=None,
+        os_codename=None,
+        kernel_version=None,
+        cpu_cores=None,
+        cpu_model=None,
+        mem_total_kb=None,
+        swap_total_kb=None,
+        ip_internal=[],
+        ip_external=None,
+        mac_addresses=[],
+        disks=[],
+        mounts=[],
+        services=None,
+        listen_ports=[],
+    )
+
+
+def to_inventory_create(data: InventoryInput) -> ServerInventoryCreate:
+    return ServerInventoryCreate(
+        composite_id=data.composite_id,
+        machine_id=data.machine_id,
+        hostname=data.hostname,
+        agent_version=data.agent_version,
+        collected_at=data.collected_at,
+        boot_time=data.boot_time,
+        agent_started_at=data.agent_started_at,
+        os_family=data.os_family,
+        os_id=data.os_id,
+        os_version=data.os_version,
+        os_codename=data.os_codename,
+        kernel_version=data.kernel_version,
+        cpu_cores=data.cpu_cores,
+        cpu_model=data.cpu_model,
+        mem_total_kb=data.mem_total_kb,
+        swap_total_kb=data.swap_total_kb,
+        ip_internal=data.ip_internal,
+        ip_external=data.ip_external,
+        mac_addresses=data.mac_addresses,
+        disks=[
+            {"name": d.name, "size_bytes": d.size_bytes, "type": d.type, "major": d.major, "minor": d.minor}
+            for d in data.disks
+        ],
+        mounts=[
+            {"mount": m.mount, "fstype": m.fstype, "total_bytes": m.total_bytes, "major": m.major, "minor": m.minor}
+            for m in data.mounts
+        ],
+        services=[{"unit": s.unit, "sub": s.sub} for s in data.services] if data.services is not None else None,
+        listen_ports=[
+            {"proto": p.proto, "addr": p.addr, "port": p.port, "uid": p.uid, "pid": p.pid, "comm": p.comm}
+            for p in data.listen_ports
+        ],
+    )
+
+
+def to_error_create(data: ErrorInput) -> ServerErrorCreate:
+    return ServerErrorCreate(
+        message_id=str(data.message_id),
+        composite_id=data.composite_id,
+        hostname=data.hostname,
+        agent_version=data.agent_version,
+        os_family=data.os_family,
+        collected_at=data.collected_at,
+        error_code=data.error_code,
+        error_message=data.error_message,
+        failed_component=data.failed_component,
+        retry_count=data.retry_count,
+        first_failed_at=data.first_failed_at,
+        recovered_at=data.recovered_at,
+        boot_time=data.boot_time,
+        agent_started_at=data.agent_started_at,
+    )
+
+
+def to_metric_create(data: MetricsInput) -> ServerMetricCreate:
+    cpu = data.cpu_stat
+    return ServerMetricCreate(
+        collected_at=data.collected_at,
+        boot_time=data.boot_time,
+        agent_started_at=data.agent_started_at,
+        cpu_user=cpu.user if cpu else None,
+        cpu_nice=cpu.nice if cpu else None,
+        cpu_system=cpu.system if cpu else None,
+        cpu_idle=cpu.idle if cpu else None,
+        cpu_iowait=cpu.iowait if cpu else None,
+        cpu_irq=cpu.irq if cpu else None,
+        cpu_softirq=cpu.softirq if cpu else None,
+        cpu_steal=cpu.steal if cpu else None,
+        mem_total_kb=data.mem_total_kb,
+        mem_free_kb=data.mem_free_kb,
+        # canonical 정규화 경계 — available/free 가 total 초과 시 클램프 (used 음수 방지).
+        mem_available_kb=clamp_ceiling(
+            data.mem_available_kb, data.mem_total_kb, field="mem_available_kb", composite_id=data.composite_id
+        ),
+        mem_buffers_kb=data.mem_buffers_kb,
+        mem_cached_kb=data.mem_cached_kb,
+        swap_total_kb=data.swap_total_kb,
+        swap_free_kb=clamp_ceiling(
+            data.swap_free_kb, data.swap_total_kb, field="swap_free_kb", composite_id=data.composite_id
+        ),
+        load_1m=data.load_1m,
+        load_5m=data.load_5m,
+        load_15m=data.load_15m,
+        disk_io=[
+            DiskIoEntry(
+                device=d.device,
+                reads_completed=d.reads_completed,
+                writes_completed=d.writes_completed,
+                sectors_read=d.sectors_read,
+                sectors_written=d.sectors_written,
+            )
+            for d in data.disk_io
+        ],
+        mounts=[
+            MountUsageEntry(
+                mount=m.mount,
+                total_bytes=m.total_bytes,
+                free_bytes=m.free_bytes,
+                avail_bytes=m.avail_bytes,
+                major=m.major,
+                minor=m.minor,
+            )
+            for m in data.mounts
+        ],
+        net_io=[
+            NetIoEntry(
+                interface=n.interface,
+                rx_bytes=n.rx_bytes,
+                tx_bytes=n.tx_bytes,
+                rx_packets=n.rx_packets,
+                tx_packets=n.tx_packets,
+                rx_errors=n.rx_errors,
+                tx_errors=n.tx_errors,
+            )
+            for n in data.net_io
+        ],
+    )
